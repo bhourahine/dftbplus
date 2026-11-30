@@ -20,10 +20,15 @@ module dftbp_derivs_dielectric
   use dftbp_dftb_densitymatrix, only : TDensityMatrix
   use dftbp_dftb_hybridxc, only : THybridXcFunc
   use dftbp_dftb_periodic, only : TAuxNeighbourList, TNeighbourList
+  use dftbp_dftb_scc, only : TScc
+  use dftbp_dftb_sparse2dense, only : unpackHS
   use dftbp_dftbplus_outputfiles, only : autotestTag, resultsTag
+  use dftbp_io_message, only : warning
   use dftbp_io_taggedoutput, only : TTaggedWriter, tagLabels
+  use dftbp_math_blasroutines, only : hemm
   use dftbp_math_counting, only : emptyStates, filledStates
   use dftbp_math_kramerskronig, only : kki2r
+  use dftbp_math_lapackroutines, only : gesv
   use dftbp_math_simplealgebra, only : determinant33
   use dftbp_math_sorting, only : merge_sort
   use dftbp_type_commontypes, only : TOrbitals, TParallelKS
@@ -51,6 +56,10 @@ module dftbp_derivs_dielectric
     !> Should atomic dipole, either approximated or calculated, be included
     logical :: isAtomicDipoleIncluded = .false.
 
+    !> Should the susceptibility be screened by the self-consistent response of the atomic
+    !! charges, i.e. should local field (RPA) effects be included
+    logical :: isLocalFieldIncluded = .false.
+
   end type TDielectricSettings
 
 
@@ -65,8 +74,8 @@ contains
   subroutine dielectric(env, settings, parallelKS, eigvals, filling, eigVecsCplx, ints,&
       & neighbourList, nNeighbourSK, symNeighbourList, nNeighbourCamSym, orb, denseDesc,&
       & iSparseStart, img2CentCell, kPoint, kWeight, coord, rCellVecs, cellVec, iCellVec, latVecs,&
-      & recVec2p, densityMatrix, hybridXc, taggedWriter, isAutotestWritten, isResultsTagWritten,&
-      & dab, errStatus)
+      & recVec2p, densityMatrix, hybridXc, sccCalc, taggedWriter, isAutotestWritten,&
+      & isResultsTagWritten, dab, errStatus)
 
     !> Environment settings
     type(TEnvironment), intent(inout) :: env
@@ -143,6 +152,9 @@ contains
     !> Hybrid functional, if in use
     class(THybridXcFunc), allocatable, intent(inout) :: hybridXc
 
+    !> SCC calculator, supplying the gamma kernel of the local field response
+    type(TScc), intent(in), allocatable :: sccCalc
+
     !> Tagged writer
     type(TTaggedWriter), intent(inout) :: taggedWriter
 
@@ -177,6 +189,25 @@ contains
     real(dp), allocatable :: imChi(:,:), reChi(:,:)
     complex(dp), allocatable :: pElement(:,:,:)
 
+    !! Local field (self-consistent) response of the atomic charges
+    logical :: isLocalField
+    integer :: nAtom, nChrgChannel, iAt1, iAt2, iChannel
+    real(dp) :: factorQ
+    !! Atom resolved gamma kernel
+    real(dp), allocatable :: gammaMat(:,:)
+    !! Imaginary (then real) part of the atom resolved charge response, lower triangle packed
+    real(dp), allocatable :: imChrgResp(:,:), reChrgResp(:,:)
+    !! Imaginary (then real) part of the atomic charge - dipole cross response
+    real(dp), allocatable :: imDipResp(:,:), reDipResp(:,:)
+    !! Spectral weights of the current transition for the two responses above
+    real(dp), allocatable :: chrgTmp(:), dipTmp(:)
+    !! Gaussian broadening weights of the energy grid, indexed by offset from the transition
+    real(dp), allocatable :: gaussWeight(:)
+    !! Overlap at the current k-point and the Mulliken transition charges built from it
+    complex(dp), allocatable :: overSqr(:,:), qTrans(:,:)
+    !! Transition dipole of the current transition, p / (i omega)
+    complex(dp) :: dTrans(3)
+
     if (settings%sigma < epsilon(0.0_dp)) then
       @:RAISE_ERROR(errStatus, -1, "dielectric module: Broadening sigma too small")
     end if
@@ -196,6 +227,13 @@ contains
     eta = imag * settings%eta
 
     cellVol = abs(determinant33(latVecs))
+
+    nAtom = size(nNeighbourSK)
+    isLocalField = settings%isLocalFieldIncluded
+    if (isLocalField .and. .not. allocated(sccCalc)) then
+      @:RAISE_ERROR(errStatus, -1, "dielectric module: LocalField requires an SCC calculation,&
+          & as it is the SCC gamma kernel that screens the response")
+    end if
 
     nOrbs = size(filling,dim=1)
     nKpts = size(filling,dim=2)
@@ -275,10 +313,46 @@ contains
 
     allocate(imChi(6, 0:nEgyPts), source = 0.0_dp)
 
+    if (isLocalField) then
+      !! The broadening weights depend only on the offset from the transition, not on which one
+      allocate(gaussWeight(-nNonZero:nNonZero))
+      do ii = -nNonZero, nNonZero
+        gaussWeight(ii) = norm * exp(lambda * (ii * settings%gridSpacing)**2)
+      end do
+      if (nSpin > 1) then
+        call warning(env%stdOut, "dielectric module: only the charge channel of the local field&
+            & response is included, the magnetisation channel kernel is neglected")
+      end if
+      !! Lower triangle of the symmetric atom resolved charge response, packed by columns
+      nChrgChannel = (nAtom * (nAtom + 1)) / 2
+      allocate(imChrgResp(nChrgChannel, 0:nEgyPts), source=0.0_dp)
+      allocate(imDipResp(3 * nAtom, 0:nEgyPts), source=0.0_dp)
+      allocate(chrgTmp(nChrgChannel))
+      allocate(dipTmp(3 * nAtom))
+      allocate(overSqr(nOrbs, nOrbs))
+      allocate(qTrans(nAtom, maxval(nTrans)))
+      allocate(gammaMat(nAtom, nAtom))
+      call sccCalc%getAtomicGammaMatrix(gammaMat, neighbourList%iNeighbour, img2CentCell)
+      !! Only the lower triangle is returned
+      do iAt1 = 1, nAtom
+        do iAt2 = iAt1 + 1, nAtom
+          gammaMat(iAt1, iAt2) = gammaMat(iAt2, iAt1)
+        end do
+      end do
+    end if
+
     do iKS = 1, parallelKS%nLocalKS
       iK = parallelKS%localKS(1, iKS)
       iS = parallelKS%localKS(2, iKS)
       factor = pi * kweight(iK) / cellVol
+      factorQ = pi * kweight(iK)
+
+      if (isLocalField) then
+        call unpackHS(overSqr, ints%overlap, kPoint(:,iK), neighbourList%iNeighbour, nNeighbourSK,&
+            & iCellVec, cellVec, denseDesc%iAtomStart, iSparseStart, img2CentCell)
+        call getTransitionCharges(qTrans, overSqr, eigVecsCplx(:,:,iKS), nTrans(iKS),&
+            & getIA(iKS)%data, denseDesc%iAtomStart)
+      end if
       lpTrans: do iTrans = 1, nTrans(iKS)
         if (wij(iKS)%data(iTrans) < epsilon(0.0)) then
           cycle lpTrans
@@ -296,6 +370,30 @@ contains
           imChi(:, jj+ii) = imChi(:, jj+ii) + chiTmp*norm*exp(lambda * (ii*settings%gridSpacing)**2)
         end do
 
+        if (isLocalField) then
+          ! Spectral weight of the charge response Pi_AB and of the charge-dipole cross response
+          ! C_A,alpha. Both carry the same energy denominator as chi itself, so the real parts
+          ! follow from the same Kramers-Kronig transform below
+          dTrans(:) = pElement(:, iTrans, iKS) / (imag * wij(iKS)%data(iTrans))
+          iChannel = 0
+          do iAt1 = 1, nAtom
+            do iAt2 = iAt1, nAtom
+              iChannel = iChannel + 1
+              chrgTmp(iChannel) = real(conjg(qTrans(iAt1, iTrans)) * qTrans(iAt2, iTrans), dp)
+            end do
+          end do
+          chrgTmp(:) = chrgTmp * factorQ * fij(iKS)%data(iTrans)
+          do kk = 1, 3
+            dipTmp(1 + (kk-1)*nAtom : kk*nAtom) =&
+                & real(conjg(qTrans(:, iTrans)) * dTrans(kk), dp)
+          end do
+          dipTmp(:) = dipTmp * factorQ * fij(iKS)%data(iTrans)
+          do ii = -nNonZero, nNonZero
+            imChrgResp(:, jj+ii) = imChrgResp(:, jj+ii) + chrgTmp * gaussWeight(ii)
+            imDipResp(:, jj+ii) = imDipResp(:, jj+ii) + dipTmp * gaussWeight(ii)
+          end do
+        end if
+
       end do lpTrans
 
     end do
@@ -307,6 +405,16 @@ contains
 
     allocate(reChi(6, 0:nEgyPts), source = 0.0_dp)
     call kki2r(settings%gridSpacing, lowerEgy, imChi, reChi, eta)
+
+    if (isLocalField) then
+      allocate(reChrgResp(nChrgChannel, 0:nEgyPts), source = 0.0_dp)
+      call kki2r(settings%gridSpacing, lowerEgy, imChrgResp, reChrgResp, eta)
+      allocate(reDipResp(3 * nAtom, 0:nEgyPts), source = 0.0_dp)
+      call kki2r(settings%gridSpacing, lowerEgy, imDipResp, reDipResp, eta)
+      call screenSusceptibility(reChi, imChi, reChrgResp, imChrgResp, reDipResp, imDipResp,&
+          & gammaMat, cellVol, errStatus)
+      @:PROPAGATE_ERROR(errStatus)
+    end if
 
     !! Convert chi to epsilon
     !reChi(:, :) = 1.0_dp + 4.0_dp * pi * reChi
@@ -356,6 +464,154 @@ contains
     end if
 
   end subroutine dielectric
+
+
+  !> Mulliken transition charges q^A_ai between the filled and empty states of a transition list
+  !!
+  !! The symmetric (hermitian) form is used,
+  !!   q^A_ai = 1/2 sum_{mu in A} [ c*_{mu a} (S c_i)_mu + (S c_a)*_mu c_{mu i} ],
+  !! which is the atom resolved monopole of the transition density. Note that these are invariant
+  !! under the diagonal gauge transformation applied to the eigenvectors in the momentum matrix
+  !! elements, so they may be evaluated in either convention.
+  subroutine getTransitionCharges(qTrans, overSqr, eigVecs, nTrans, getIA, iAtomStart)
+
+    !> Transition charges, (atom, transition)
+    complex(dp), intent(out) :: qTrans(:,:)
+
+    !> Lower triangle of the overlap matrix at the current k-point
+    complex(dp), intent(in) :: overSqr(:,:)
+
+    !> Eigenvectors at the current k-point and spin, (orbital, state)
+    complex(dp), intent(in) :: eigVecs(:,:)
+
+    !> Number of transitions to evaluate
+    integer, intent(in) :: nTrans
+
+    !> Filled and empty state index of each transition
+    integer, intent(in) :: getIA(:,:)
+
+    !> Offset of the first orbital of each atom in the square matrices
+    integer, intent(in) :: iAtomStart(:)
+
+    complex(dp), allocatable :: sc(:,:)
+    integer :: nAtom, iTrans, iFil, iEmp, iAt, ii, jj
+
+    nAtom = size(qTrans, dim=1)
+
+    allocate(sc, mold=eigVecs)
+    call hemm(sc, 'l', overSqr, eigVecs)
+
+    do iTrans = 1, nTrans
+      iFil = getIA(iTrans, 1)
+      iEmp = getIA(iTrans, 2)
+      do iAt = 1, nAtom
+        ii = iAtomStart(iAt)
+        jj = iAtomStart(iAt + 1) - 1
+        qTrans(iAt, iTrans) = 0.5_dp&
+            & * (sum(conjg(eigVecs(ii:jj, iEmp)) * sc(ii:jj, iFil))&
+            & + sum(conjg(sc(ii:jj, iEmp)) * eigVecs(ii:jj, iFil)))
+      end do
+    end do
+
+  end subroutine getTransitionCharges
+
+
+  !> Screen the independent particle susceptibility with the self-consistent response of the
+  !! atomic charges, i.e. include local field effects at the level of the SCC gamma kernel
+  !!
+  !! A field along beta perturbs the one electron Hamiltonian by E_beta r_beta + sum_A v_A q^A,
+  !! with the induced potential v = gamma dq. The induced Mulliken charges then satisfy
+  !!   (1 + Pi gamma) dq = -C E,
+  !! where Pi_AB and C_A,alpha are the charge and charge-dipole responses assembled by the caller,
+  !! and the dipole that the induced potential adds to the independent particle result gives
+  !!   chi = chi0 - (1/V) C^T gamma (1 + Pi gamma)^-1 C.
+  !! At zero frequency Pi is positive semidefinite and gamma positive definite, so that
+  !! gamma (1 + Pi gamma)^-1 = (gamma^-1 + Pi)^-1 is positive definite and the correction always
+  !! screens. Note also that the periodic gamma excludes the G=0 term of the Ewald sum,
+  !! so this is the modified (macroscopic field free) kernel and 1 + 4 pi chi is the macroscopic
+  !! dielectric function rather than its inverse.
+  subroutine screenSusceptibility(reChi, imChi, reChrgResp, imChrgResp, reDipResp, imDipResp,&
+      & gammaMat, cellVol, errStatus)
+
+    !> Real part of the susceptibility, screened on exit
+    real(dp), intent(inout) :: reChi(:,0:)
+
+    !> Imaginary part of the susceptibility, screened on exit
+    real(dp), intent(inout) :: imChi(:,0:)
+
+    !> Real part of the atom resolved charge response, lower triangle packed by columns
+    real(dp), intent(in) :: reChrgResp(:,0:)
+
+    !> Imaginary part of the atom resolved charge response
+    real(dp), intent(in) :: imChrgResp(:,0:)
+
+    !> Real part of the charge - dipole cross response, (atom + nAtom * (cartesian - 1))
+    real(dp), intent(in) :: reDipResp(:,0:)
+
+    !> Imaginary part of the charge - dipole cross response
+    real(dp), intent(in) :: imDipResp(:,0:)
+
+    !> Atom resolved gamma kernel
+    real(dp), intent(in) :: gammaMat(:,:)
+
+    !> Volume of the unit cell
+    real(dp), intent(in) :: cellVol
+
+    !> Status of operation
+    type(TStatus), intent(out) :: errStatus
+
+    complex(dp), allocatable :: chrgResp(:,:), dipResp(:,:), dysonMat(:,:), gammaCplx(:,:)
+    complex(dp), allocatable :: screened(:,:)
+    complex(dp) :: chiCorr(3,3)
+    integer :: nAtom, nEgyPts, iOmega, iAt1, iAt2, iChannel, ii, jj, kk
+
+    nAtom = size(gammaMat, dim=1)
+    nEgyPts = size(imChi, dim=2) - 1
+
+    allocate(chrgResp(nAtom, nAtom))
+    allocate(dipResp(nAtom, 3))
+    allocate(dysonMat(nAtom, nAtom))
+    allocate(screened(nAtom, 3))
+    allocate(gammaCplx(nAtom, nAtom))
+    gammaCplx(:,:) = cmplx(gammaMat, 0.0_dp, dp)
+
+    do iOmega = 0, nEgyPts
+
+      iChannel = 0
+      do iAt1 = 1, nAtom
+        do iAt2 = iAt1, nAtom
+          iChannel = iChannel + 1
+          chrgResp(iAt2, iAt1) = cmplx(reChrgResp(iChannel, iOmega),&
+              & imChrgResp(iChannel, iOmega), dp)
+          chrgResp(iAt1, iAt2) = chrgResp(iAt2, iAt1)
+        end do
+      end do
+      do kk = 1, 3
+        dipResp(:, kk) = cmplx(reDipResp(1 + (kk-1)*nAtom : kk*nAtom, iOmega),&
+            & imDipResp(1 + (kk-1)*nAtom : kk*nAtom, iOmega), dp)
+      end do
+
+      dysonMat(:,:) = matmul(chrgResp, gammaCplx)
+      do iAt1 = 1, nAtom
+        dysonMat(iAt1, iAt1) = dysonMat(iAt1, iAt1) + 1.0_dp
+      end do
+      screened(:,:) = dipResp
+      call gesv(dysonMat, screened, status=errStatus)
+      @:PROPAGATE_ERROR(errStatus)
+
+      chiCorr(:,:) = matmul(transpose(dipResp), matmul(gammaCplx, screened)) / cellVol
+      do kk = 1, 6
+        ii = quadOrder(1, kk)
+        jj = quadOrder(2, kk)
+        reChi(kk, iOmega) = reChi(kk, iOmega)&
+            & - 0.5_dp * real(chiCorr(ii, jj) + chiCorr(jj, ii), dp)
+        imChi(kk, iOmega) = imChi(kk, iOmega)&
+            & - 0.5_dp * aimag(chiCorr(ii, jj) + chiCorr(jj, ii))
+      end do
+
+    end do
+
+  end subroutine screenSusceptibility
 
 
   !> Evaluate onsite dipole matrix elements using the approximation in the PRB of Sandu, doi:

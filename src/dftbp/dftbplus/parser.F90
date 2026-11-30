@@ -5512,6 +5512,8 @@ contains
             & call detailedError(child, "Too small sigma for dielectric broadening")
         call getChildValue(child, "AtomDipole", ctrl%evaluateDielectricFn%isAtomicDipoleIncluded,&
             & .false.)
+        call getChildValue(child, "LocalField",&
+            & ctrl%evaluateDielectricFn%isLocalFieldIncluded, .false.)
       end if
 
       call localiseName(node, "Localize", "Localise")
