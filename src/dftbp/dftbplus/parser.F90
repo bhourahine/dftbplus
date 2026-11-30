@@ -6911,7 +6911,8 @@ contains
     logical :: needsPoissonBox
 
   #:if WITH_TRANSPORT
-    integer :: ii
+    integer :: ii, nOverRides
+    type(fnodeList), pointer :: pNodeList
   #:endif
 
     poisson%defined = .true.
@@ -6977,11 +6978,13 @@ contains
     call getChildValue(pNode, "MaxPoissonIterations", poisson%maxPoissIter, 60)
 
     poisson%overrideBC(:) = poissonBCsEnum%periodic
-    call getChild(pNode, "OverrideDefaultBC", pTmp, requested=.false.)
-    if (associated(pTmp)) then
+    call getChildren(pNode, "OverrideDefaultBC", pNodeList)
+    nOverRides = getLength(pNodeList)
+    do ii = 1, nOverRides
+      call getItem1(pNodeList, ii, pTmp)
       call getPoissonBoundaryConditionOverrides(pTmp,&
           & [ poissonBCsEnum%dirichlet, poissonBCsEnum%neumann ], poisson%overrideBC)
-    end if
+    end do
 
     poisson%overrBulkBC(:) = poissonBCsEnum%unset
     call getChild(pNode, "OverrideBulkBC", pTmp, requested=.false.)
@@ -7209,15 +7212,6 @@ contains
           end select
         end do
         call destruct(lStr)
-      end if
-    end do
-
-    ! If a face is set to be periodic, the opposite one should be of the same type
-    do ii = 1, 3
-      faceBC = overrideBC(2 * ii)
-      oppositeBC = overrideBC(2 * ii - 1)
-      if (faceBC == poissonBCsEnum%periodic .neqv. oppositeBC == poissonBCsEnum%periodic) then
-        call detailedError(pChild, "Periodic override must be set both min max along "//sDirs(ii))
       end if
     end do
 

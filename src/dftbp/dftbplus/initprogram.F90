@@ -86,7 +86,7 @@ module dftbp_dftbplus_initprogram
   use dftbp_extlibs_elpa, only : withElpa
   use dftbp_extlibs_elsiiface, only : withELSI
   use dftbp_extlibs_plumed, only : TPlumedCalc, TPlumedCalc_init, withPlumed
-  use dftbp_extlibs_poisson, only : TPoissonInput
+  use dftbp_extlibs_poisson, only : TPoissonInfo, TPoissonInput
   use dftbp_extlibs_sdftd3, only : TSDFTD3, TSDFTD3_init, writeSDFTD3Info
   use dftbp_extlibs_tblite, only : TTBLite, TTBLite_init, writeTBLiteInfo
   use dftbp_geometry_control, only : TGeomChanges
@@ -294,6 +294,9 @@ module dftbp_dftbplus_initprogram
 
     !> ADT for neighbour parameters, for dispersion and transport calculations
     type(TAuxNeighbourList), allocatable :: extendedGeometryNeighbourList
+
+    !> ADT for neighbour parameters, for Poisson box Ewald calculations
+    type(TAuxNeighbourList), allocatable :: extendedGeometryPoisson
 
     !> Nr. of neighbours for atoms out to max interaction distance (excluding Ewald terms)
     integer, allocatable :: nNeighbourSK(:)
@@ -1830,6 +1833,8 @@ contains
             & this%boundaryCond%iBoundaryCondition, coulombInput)
       end if
 
+
+
       if (allocated(input%ctrl%dipoleCorrInput)) then
         call ensureCorrREquirements(input%ctrl%dipoleCorrInput, errStatus, this%latVec, this%nrChrg)
         if (errStatus%hasError()) call error(errStatus%message)
@@ -2061,7 +2066,7 @@ contains
     this%tPrintEigVecsTxt = input%ctrl%tPrintEigVecsTxt
 
     this%tPrintForces = input%ctrl%tPrintForces
-    this%tForces = input%ctrl%tForces .or. this%tPrintForces 
+    this%tForces = input%ctrl%tForces .or. this%tPrintForces
     if (this%isLinResp) then
       this%tForces = this%tForces .or. input%ctrl%lrespini%tNaCoupling
       allocate(this%linearResponse)
@@ -2981,9 +2986,19 @@ contains
         call initAuxDispGeometry_(this%extendedGeometryNeighbourList, this%transpar, this%nAtom,&
             & this%nAllAtom, this%coord0, this%species0, this%dispersion%getRCutOff(),&
             & nInitNeighbour)
-        call writeXYZAuxGeometry(env, this%extendedGeometryNeighbourList, input%geom%speciesNames)
+        call writeXYZAuxGeometry(env, "contactedTmp.xyz", this%extendedGeometryNeighbourList,&
+            & input%geom%speciesNames)
       end if
 
+    end if
+  #:endif
+
+  #:if  WITH_POISSON
+    if (this%tPoisson) then
+      call initAuxPoissonGeometry_(this%extendedGeometryPoisson, input%poisson, input%geom,&
+          & this%transpar, this%nAtom, this%nAllAtom, this%coord0, this%species0, nInitNeighbour)
+      call writeXYZAuxGeometry(env, "poissonTmp.xyz", this%extendedGeometryPoisson,&
+          & input%geom%speciesNames)
     end if
   #:endif
 
@@ -5537,9 +5552,9 @@ contains
 
       if (this%isLinResp) then
         ! For NA coupling store gradient for several states,
-        ! otherwise store excited state gradient for state of interest only     
+        ! otherwise store excited state gradient for state of interest only
         if (this%linearResponse%tNaCoupling) then
-        
+
           dLev = this%linearResponse%indNACouplings(2) - this%linearResponse%indNACouplings(1) + 1
           allocate(this%naCouplings(3, this%nAtom, dLev*(dLev-1)/2))
           if (this%linearResponse%indNACouplings(1) == 0) then
@@ -5547,11 +5562,11 @@ contains
           else
             allocate(this%excitedDerivs(3, this%nAtom, dLev))
           end if
-        
+
         else if (this%tLinRespZVect .and. this%tCasidaForces) then
           allocate(this%excitedDerivs(3, this%nAtom, 1))
         end if
-        
+
         if(this%linearResponse%isCIopt) then
           if (.not. this%linearResponse%tNaCoupling) then
             call error("Optimization of CI requires StateCouplings keyword.")
@@ -7313,11 +7328,158 @@ contains
   end subroutine initAuxDispGeometry_
 
 
-  subroutine writeXYZAuxGeometry(env, extendedGeometryNeighbourList, speciesNames)
+#:if  WITH_POISSON
+
+  !> Set-up auxiliary geometry for Poisson solution
+  !! Note, need to move parts of this for updating geometries
+  subroutine initAuxPoissonGeometry_(extendedGeometryNeighbourList, poisson, geom, transpar, nAtom,&
+      & nAllAtom, coords0, species0, nInitNeighbour)
+    use dftbp_poisson_boundaryconditions, only : poissonBCsEnum, bcPoissonNames
+    use dftbp_poisson_parameters, only : PoissBounds
+    use dftbp_type_typegeometry, only : TGeometry
+
+    !> ADT for neighbour parameters
+    type(TAuxNeighbourList), allocatable, intent(out) :: extendedGeometryNeighbourList
+
+    !> Poisson solver settings
+    type(TPoissonInfo), intent(in) :: poisson
+
+    !> Atomic geometry of the system, including the contact atoms
+    type(TGeometry), intent(in) :: geom
+
+    !> Transport parameters (if relevant)
+    type(TTransPar), intent(in) :: transpar
+
+    !> Number of unique atoms in the system
+    integer, intent(out) :: nAtom
+
+    !> Number of atoms including images in the system
+    integer, intent(out) :: nAllAtom
+
+    !> Coordinates of the central cell atoms
+    real(dp), allocatable, intent(in) :: coords0(:,:)
+
+    !> Species of the central cell atoms
+    integer, allocatable, intent(in) :: species0(:)
+
+    !> First guess for nr. of neighbours
+    integer, intent(in) :: nInitNeighbour
+
+    integer :: nRepeat(3) = 1
+    integer :: ii, jj, kk, iAt, iBox, BCs(2,3)
+    real(dp) :: box(2,3), delta(3)
+    integer :: nAtom_
+    real(dp), allocatable :: coords0_(:,:)
+    integer, allocatable :: species0_(:)
+
+    allocate(extendedGeometryNeighbourList)
+
+    nAtom_ = nAtom
+    coords0_ = coords0
+    species0_ = species0
+
+    ! Need full logic from the Poisson solver for geometry of the box
+    if (geom%tPeriodic) then
+
+    else
+
+      box(1,:) = (maxval(coords0, 2) + minval(coords0, 2) - poisson%poissBox)/2.0_dp
+      box(2,:) = (maxval(coords0, 2) + minval(coords0, 2) + poisson%poissBox)/2.0_dp
+
+      if (transpar%ncont == 0) then
+
+        ! Default boundary is Dirichlet
+        BCs(:,:) = poissonBCsEnum%neumann
+        kk = 0
+        do ii = 1, 3
+          do jj = 1, 2
+            kk = kk + 1
+            if (poisson%overrideBC(kk) /= poissonBCsEnum%periodic) then
+              BCs(jj,ii) = poisson%overrideBC(kk)
+            end if
+          end do
+        end do
+
+        nRepeat(:) = 2
+        do ii = 1, 3
+          if (BCs(1,ii) /= BCs(2,ii)) nRepeat(ii) = 4
+        end do
+        nAtom_ = product(nRepeat) * nAtom
+        deallocate(species0_)
+        allocate(species0_(nAtom_))
+        deallocate(coords0_)
+        allocate(coords0_(3, nAtom_))
+        iBox = 0
+        delta(:) = 0.0_dp
+        do ii = 0, nRepeat(1) - 1
+          delta(1) = poisson%poissBox(1) * ii
+          do jj = 0, nRepeat(2) - 1
+            delta(2) = poisson%poissBox(2) * jj
+            do kk = 0, nRepeat(3) - 1
+              delta(3) = poisson%poissBox(3) * kk
+              species0_(iBox * nAtom + 1 : (iBox+1) * nAtom) = species0
+              coords0_(:, iBox * nAtom + 1 : (iBox+1) * nAtom) = coords0
+              if (mod(ii,2) == 1) call sigmaOperation(coords0_(:, iBox * nAtom + 1 :&
+                  & (iBox+1) * nAtom), box, 1)
+              if (mod(jj,2) == 1) call sigmaOperation(coords0_(:, iBox * nAtom + 1 :&
+                  & (iBox+1) * nAtom), box, 2)
+              if (mod(kk,2) == 1) call sigmaOperation(coords0_(:, iBox * nAtom + 1 :&
+                  & (iBox+1) * nAtom), box, 3)
+              do iAt = 1, nAtom
+                coords0_(:, iBox * nAtom + iAt) = coords0_(:, iBox * nAtom + iAt) + delta
+              end do
+              iBox = iBox + 1
+            end do
+          end do
+        end do
+
+      end if
+
+    end if
+
+    call TAuxNeighbourList_init(extendedGeometryNeighbourList, nAtom_, nAtom_, nInitNeighbour)
+
+    extendedGeometryNeighbourList%nAtom0 = nAtom_
+    extendedGeometryNeighbourList%coord0 = coords0_
+    extendedGeometryNeighbourList%species0 = species0_
+
+  end subroutine initAuxPoissonGeometry_
+
+
+  !> Apply reflection operation to selected box face
+  subroutine sigmaOperation(coords, box, iFace)
+
+    !> Coordinates
+    real(dp), intent(inout) :: coords(:,:)
+
+    !> Box minimum and maximum on each direction
+    real(dp), intent(in) :: box(:,:)
+
+    !> Which face to reflect on
+    integer, intent(in) :: iFace
+
+    integer :: iAt, nAt
+
+    nAt = size(coords, dim=2)
+    do iAt = 1, nAt
+      coords(iFace, iAt) = coords(iFace, iAt) - box(1,iFace)
+      coords(iFace, iAt) = -coords(iFace, iAt)
+      coords(iFace, iAt) = coords(iFace, iAt) + box(2,iFace)
+    end do
+
+  end subroutine sigmaOperation
+
+#:endif
+
+
+  subroutine writeXYZAuxGeometry(env, fileName, extendedGeometryNeighbourList, speciesNames)
     use dftbp_io_formatout, only : writeXYZFormat
 
     !> Environment settings
     type(TEnvironment), intent(in) :: env
+
+    !> File name of a file to be created
+    character(len=*), intent(in) :: fileName
 
     !> ADT for neighbour parameters
     type(TAuxNeighbourList), intent(in) :: extendedGeometryNeighbourList
@@ -7326,7 +7488,7 @@ contains
     character(*), intent(in) :: speciesNames(:)
 
     if (env%tGlobalLead) then
-      call writeXYZFormat("contactedTmp.xyz", extendedGeometryNeighbourList%coord0,&
+      call writeXYZFormat(fileName, extendedGeometryNeighbourList%coord0,&
           & extendedGeometryNeighbourList%Species0, speciesNames)
     end if
 
