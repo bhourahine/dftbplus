@@ -1,0 +1,53 @@
+# Local field (self-consistent) screening of the dielectric function.
+#
+# A water molecule in a 12 Angstrom box, rotated into a general orientation so that every
+# component of the susceptibility tensor is non-zero and the atom resolved charge response has
+# to be assembled and inverted correctly. The polar (C_2v) site symmetry of the atoms is what
+# allows a uniform field to induce net atomic charges at all: in a crystal whose atoms sit on
+# non-polar sites (T_d in diamond or zincblende, for instance) the monopole response vanishes
+# identically by symmetry and this screening is exactly zero.
+#
+# Step 1 converges the charges, step 2 evaluates the dielectric function once on them, since the
+# module is called from inside the SCC loop.
+
+Geometry = GenFormat {
+    3  S
+    O H
+    1  1        0.0000000000       0.0000000000       0.0000000000
+    2  2        0.3088016853       0.8901438215      -0.1734185581
+    3  2       -0.8171024750       0.1198713427       0.4855542261
+          0.0000000000       0.0000000000       0.0000000000
+         12.0000000000       0.0000000000       0.0000000000
+          0.0000000000      12.0000000000       0.0000000000
+          0.0000000000       0.0000000000      12.0000000000
+}
+
+Hamiltonian = DFTB {
+    SCC = Yes
+    SccTolerance = 1.0E-10
+    MaxAngularMomentum {
+        O = "p"
+        H = "s"
+    }
+    Filling = Fermi {
+        Temperature [Kelvin] = 0.0
+    }
+    SlaterKosterFiles {
+        Prefix = {slakos/origin/mio-1-1/}
+        O-O = "O-O.skf"
+        O-H = "O-H.skf"
+        H-O = "H-O.skf"
+        H-H = "H-H.skf"
+    }
+    KPointsAndWeights = {
+        0.25 0.25 0.25   1.0
+    }
+}
+
+Options {
+    WriteAutotestTag = No # not for the initial calculation
+}
+
+ParserOptions = {
+    ParserVersion = 14
+}

@@ -46,8 +46,11 @@ contains
     n = size(im, dim=2)
     re(:,:) = 0.0_dp
 
+    !! Each iteration writes only its own column re(:,ii), so no reduction is needed. An array
+    !! reduction would give every thread a private copy of the whole result, which overflows the
+    !! OpenMP thread stack once there are more than a few channels.
     !$OMP PARALLEL DO&
-    !$OMP& DEFAULT(SHARED) PRIVATE(jj, er, ei) SCHEDULE(RUNTIME) REDUCTION(+:re)
+    !$OMP& DEFAULT(SHARED) PRIVATE(jj, er, ei) SCHEDULE(RUNTIME)
     do ii = 1, n
       er = lowerLimit + real(ii-1, dp) * delta
       do jj = 1, n

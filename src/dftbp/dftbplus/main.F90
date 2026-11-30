@@ -3459,8 +3459,8 @@ contains
           call dielectric(env, evaluateDielectricFn, parallelKS, eigen, filling, eigvecsCplx, ints,&
               & neighbourList, nNeighbourSK, symNeighbourList, nNeighbourCamSym, orb, denseDesc,&
               & iSparseStart, img2CentCell, kPoint, kWeight, coord, rCellVecs, cellVec, iCellVec,&
-              & latVecs, densityMatrix, hybridXc, taggedWriter, this%tWriteAutotest,&
-              & this%tWriteResultsTag, dab, errStatus)
+              & latVecs, recVecs2p, densityMatrix, hybridXc, this%scc, taggedWriter,&
+              & this%tWriteAutotest, this%tWriteResultsTag, dab, errStatus)
           @:PROPAGATE_ERROR(errStatus)
         end if
       #:endif
