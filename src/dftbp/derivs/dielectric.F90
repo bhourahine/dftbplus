@@ -67,6 +67,10 @@ module dftbp_derivs_dielectric
     !! equation are continued to the complex frequency omega + i eta. Zero means: use Sigma.
     real(dp) :: localFieldBroadening = 0.0_dp
 
+    !> Upper energy bound for writing the k-dependent transition table to transitions.dat. Zero or
+    !! negative means write nothing (default).
+    real(dp) :: transitionWindow = 0.0_dp
+
   end type TDielectricSettings
 
 
@@ -347,6 +351,11 @@ contains
         & latVecs, recVec2p, densityMatrix, hybridXc, dab, errStatus)
     @:PROPAGATE_ERROR(errStatus)
 
+    if (settings%transitionWindow > 0.0_dp) then
+      call writeTransitions(settings%transitionWindow, parallelKS, eigvals, kPoint, kWeight,&
+          & nTrans, getIA, wij, fij, pElement)
+    end if
+
     allocate(imChi(6, 0:nEgyPts), source = 0.0_dp)
 
     if (isLocalField) then
@@ -507,6 +516,76 @@ contains
     end if
 
   end subroutine dielectric
+
+
+  !> Write the transition table for all k-points.
+  subroutine writeTransitions(window, parallelKS, eigvals, kPoint, kWeight, nTrans, getIA, wij,&
+      & fij, pElement)
+
+    !> Transitions above this energy (Hartree) are not written
+    real(dp), intent(in) :: window
+
+    !> K-points and spins processed locally
+    type(TParallelKS), intent(in) :: parallelKS
+
+    !> Eigenvalue of each level, k-point and spin channel
+    real(dp), intent(in) :: eigvals(:,:,:)
+
+    !> K-points
+    real(dp), intent(in) :: kPoint(:,:)
+
+    !> Weights for k-points
+    real(dp), intent(in) :: kWeight(:)
+
+    !> Number of transitions per local k-point and spin
+    integer, intent(in) :: nTrans(:)
+
+    !> (filled, empty) level index of each transition
+    type(TWrappedInt2), intent(in) :: getIA(:)
+
+    !> Transition energies, ascending
+    type(TWrappedReal1), intent(in) :: wij(:)
+
+    !> Occupation differences
+    type(TWrappedReal1), intent(in) :: fij(:)
+
+    !> Momentum matrix elements
+    complex(dp), intent(in) :: pElement(:,:,:)
+
+    type(TFileDescr) :: fd
+    integer :: iKS, iK, iS, iTrans, iFil, iEmp, ii
+
+    call openFile(fd, "transitions.dat", mode="w")
+    write(fd%unit, '(a)') "# Momentum matrix table."
+    write(fd%unit, '(a,es12.4,a)') "# Transitions below ", window * Hartree__eV, " eV only."
+    write(fd%unit, '(a)') "# Energies in eV; momentum matrix elements in atomic units."
+    write(fd%unit, '(a)') "#    ik    is          k1          k2          k3   kweight&
+        &       i       a             E_i             E_a            w_ia            f_ia&
+        &          Re(px)          Im(px)          Re(py)          Im(py)          Re(pz)&
+        &          Im(pz)"
+    do iKS = 1, parallelKS%nLocalKS
+      iK = parallelKS%localKS(1, iKS)
+      iS = parallelKS%localKS(2, iKS)
+      lpWrite: do iTrans = 1, nTrans(iKS)
+        if (wij(iKS)%data(iTrans) < epsilon(0.0_dp)) then
+          cycle lpWrite
+        end if
+        !! The list is sorted by transition energy, so the first one past the window ends it
+        if (wij(iKS)%data(iTrans) > window) then
+          exit lpWrite
+        end if
+        iFil = getIA(iKS)%data(iTrans, 1)
+        iEmp = getIA(iKS)%data(iTrans, 2)
+        write(fd%unit, '(2i6,3f12.8,f10.6,2i8,10es16.8)') iK, iS, kPoint(:, iK), kWeight(iK),&
+            & iFil, iEmp, eigvals(iFil, iK, iS) * Hartree__eV,&
+            & eigvals(iEmp, iK, iS) * Hartree__eV, wij(iKS)%data(iTrans) * Hartree__eV,&
+            & fij(iKS)%data(iTrans),&
+            & (real(pElement(ii, iTrans, iKS), dp), aimag(pElement(ii, iTrans, iKS)), ii = 1, 3)
+      end do lpWrite
+    end do
+    call closeFile(fd)
+
+  end subroutine writeTransitions
 
 
   !> Mulliken transition charges q^A_ai between the filled and empty states of a transition list

@@ -5524,6 +5524,13 @@ contains
           if (ctrl%evaluateDielectricFn%localFieldBroadening < 0.0_dp)&
               & call detailedError(child, "Negative LocalFieldBroadening")
         end if
+        ! Zero (the default) switches the transition table off entirely
+        call getChildValue(child, "WriteTransitions",&
+            & ctrl%evaluateDielectricFn%transitionWindow, 0.0_dp, modifier=modifier, child=child2)
+        call convertUnitHsd(char(modifier), energyUnits, child2,&
+            & ctrl%evaluateDielectricFn%transitionWindow)
+        if (ctrl%evaluateDielectricFn%transitionWindow < 0.0_dp)&
+            & call detailedError(child, "Negative WriteTransitions energy window")
       end if
 
       call localiseName(node, "Localize", "Localise")
