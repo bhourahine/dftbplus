@@ -5512,6 +5512,25 @@ contains
             & call detailedError(child, "Too small sigma for dielectric broadening")
         call getChildValue(child, "AtomDipole", ctrl%evaluateDielectricFn%isAtomicDipoleIncluded,&
             & .false.)
+        call getChildValue(child, "LocalField",&
+            & ctrl%evaluateDielectricFn%isLocalFieldIncluded, .false.)
+        if (ctrl%evaluateDielectricFn%isLocalFieldIncluded) then
+          ! Defaults to Sigma, which the dielectric module substitutes when this is zero
+          call getChildValue(child, "LocalFieldBroadening",&
+              & ctrl%evaluateDielectricFn%localFieldBroadening, 0.0_dp, modifier=modifier,&
+              & child=child2)
+          call convertUnitHsd(char(modifier), energyUnits, child2,&
+              & ctrl%evaluateDielectricFn%localFieldBroadening)
+          if (ctrl%evaluateDielectricFn%localFieldBroadening < 0.0_dp)&
+              & call detailedError(child, "Negative LocalFieldBroadening")
+        end if
+        ! Zero (the default) switches the transition table off entirely
+        call getChildValue(child, "WriteTransitions",&
+            & ctrl%evaluateDielectricFn%transitionWindow, 0.0_dp, modifier=modifier, child=child2)
+        call convertUnitHsd(char(modifier), energyUnits, child2,&
+            & ctrl%evaluateDielectricFn%transitionWindow)
+        if (ctrl%evaluateDielectricFn%transitionWindow < 0.0_dp)&
+            & call detailedError(child, "Negative WriteTransitions energy window")
       end if
 
       call localiseName(node, "Localize", "Localise")

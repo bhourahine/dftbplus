@@ -14,7 +14,7 @@ module dftbp_math_kramerskronig
   implicit none
 
   private
-  public :: kki2r
+  public :: kki2r, kki2c
 
 contains
 
@@ -46,8 +46,11 @@ contains
     n = size(im, dim=2)
     re(:,:) = 0.0_dp
 
+    !! Each iteration writes only its own column re(:,ii), so no reduction is needed. An array
+    !! reduction would give every thread a private copy of the whole result, which overflows the
+    !! OpenMP thread stack once there are more than a few channels.
     !$OMP PARALLEL DO&
-    !$OMP& DEFAULT(SHARED) PRIVATE(jj, er, ei) SCHEDULE(RUNTIME) REDUCTION(+:re)
+    !$OMP& DEFAULT(SHARED) PRIVATE(jj, er, ei) SCHEDULE(RUNTIME)
     do ii = 1, n
       er = lowerLimit + real(ii-1, dp) * delta
       do jj = 1, n
@@ -58,5 +61,61 @@ contains
     !$OMP END PARALLEL DO
 
   end subroutine kki2r
+
+
+  !> Spectral representation of a response function at the complex frequency omega + i eta,
+  !! reconstructed from its imaginary part on the real axis,
+  !!
+  !!   chi(omega + i eta) = (2/pi) int domega' omega' Im chi(omega') / (omega'^2 - (omega+i eta)^2)
+  !!
+  !! For eta -> 0 the real part of the result is what kki2r returns. A finite eta instead gives
+  !! every pole of the input spectrum a Lorentzian of half width eta, and -- which is the point --
+  !! leaves a non-vanishing imaginary part at frequencies where the input spectrum is zero. A
+  !! Dyson equation built on such a continuation therefore produces collective poles with a width
+  !! even when they fall between the poles of the input, where a Kramers-Kronig real part paired
+  !! with the bare imaginary part would leave them undamped and invisible.
+  subroutine kki2c(delta, lowerLimit, im, cmplxVal, eta)
+
+    !> Grid spacing for data
+    real(dp), intent(in) :: delta
+
+    !> Lower limit for integral (i.e. lowest value grid point)
+    real(dp), intent(in) :: lowerLimit
+
+    !> Imaginary part of the response on the real frequency axis
+    real(dp), intent(in) :: im(:,:)
+
+    !> Response continued to omega + i eta
+    complex(dp), intent(out) :: cmplxVal(:,:)
+
+    !> Lorentzian half width, i.e. the imaginary part of the frequency. Must exceed the grid
+    !! spacing for the quadrature of the near-singular integrand to make sense.
+    real(dp), intent(in) :: eta
+
+    integer :: ii, jj, n
+    !! Real value of the integration grid point
+    real(dp) :: ei
+    !! Square of the complex frequency of the current output point
+    complex(dp) :: er2
+
+    @:ASSERT(all(shape(cmplxVal) == shape(im)))
+    @:ASSERT(eta > 0.0_dp)
+
+    n = size(im, dim=2)
+    cmplxVal(:,:) = (0.0_dp, 0.0_dp)
+
+    !! As in kki2r, each iteration writes only its own column, so no array reduction is wanted
+    !$OMP PARALLEL DO&
+    !$OMP& DEFAULT(SHARED) PRIVATE(jj, ei, er2) SCHEDULE(RUNTIME)
+    do ii = 1, n
+      er2 = cmplx(lowerLimit + real(ii-1, dp) * delta, eta, dp)**2
+      do jj = 1, n
+        ei = lowerLimit + real(jj-1, dp) * delta
+        cmplxVal(:,ii) = cmplxVal(:,ii) + im(:,jj) * (2.0_dp*delta/pi) * (ei / (ei**2 - er2))
+      end do
+    end do
+    !$OMP END PARALLEL DO
+
+  end subroutine kki2c
 
 end module dftbp_math_kramerskronig
