@@ -27,7 +27,7 @@ module dftbp_derivs_dielectric
   use dftbp_io_taggedoutput, only : TTaggedWriter, tagLabels
   use dftbp_math_blasroutines, only : hemm
   use dftbp_math_counting, only : emptyStates, filledStates
-  use dftbp_math_kramerskronig, only : kki2r
+  use dftbp_math_kramerskronig, only : kki2c, kki2r
   use dftbp_math_lapackroutines, only : gesv
   use dftbp_math_simplealgebra, only : determinant33
   use dftbp_math_sorting, only : merge_sort
@@ -60,8 +60,20 @@ module dftbp_derivs_dielectric
     !! charges, i.e. should local field (RPA) effects be included
     logical :: isLocalFieldIncluded = .false.
 
+    !> Lorentzian half width at which the local field Dyson equation is solved. The screened
+    !! poles are blue shifted away from the independent particle ones and generally fall where
+    !! the independent particle spectrum vanishes, so they only acquire a width -- and hence only
+    !! appear in the absorptive part at all -- if the response functions entering the Dyson
+    !! equation are continued to the complex frequency omega + i eta. Zero means: use Sigma.
+    real(dp) :: localFieldBroadening = 0.0_dp
+
   end type TDielectricSettings
 
+
+  !> Fractional extension of the upper end of the energy grid when local fields are included.
+  !! The grid is otherwise sized from the independent particle transitions, whereas the screened
+  !! poles lie above them and would fall off the top of it.
+  real(dp), parameter :: localFieldEgyMargin = 0.5_dp
 
   !> Ordering for symmetric 3x3 matrix elements
   integer, parameter :: quadOrder(2,6) = reshape([1,1,2,1,2,2,1,3,2,3,3,3], [2,6])
@@ -195,10 +207,10 @@ contains
     real(dp) :: factorQ
     !! Atom resolved gamma kernel
     real(dp), allocatable :: gammaMat(:,:)
-    !! Imaginary (then real) part of the atom resolved charge response, lower triangle packed
-    real(dp), allocatable :: imChrgResp(:,:), reChrgResp(:,:)
-    !! Imaginary (then real) part of the atomic charge - dipole cross response
-    real(dp), allocatable :: imDipResp(:,:), reDipResp(:,:)
+    !! Spectral function of the atom resolved charge response, lower triangle packed
+    real(dp), allocatable :: imChrgResp(:,:)
+    !! Spectral function of the atomic charge - dipole cross response
+    real(dp), allocatable :: imDipResp(:,:)
     !! Spectral weights of the current transition for the two responses above
     real(dp), allocatable :: chrgTmp(:), dipTmp(:)
     !! Gaussian broadening weights of the energy grid, indexed by offset from the transition
@@ -207,6 +219,10 @@ contains
     complex(dp), allocatable :: overSqr(:,:), qTrans(:,:)
     !! Transition dipole of the current transition, p / (i omega)
     complex(dp) :: dTrans(3)
+    !! Lorentzian half width of the local field Dyson equation
+    real(dp) :: etaLocalField
+    !! chi, the charge response and the charge-dipole response continued to omega + i eta
+    complex(dp), allocatable :: chiCplx(:,:), chrgRespCplx(:,:), dipRespCplx(:,:)
 
     if (settings%sigma < epsilon(0.0_dp)) then
       @:RAISE_ERROR(errStatus, -1, "dielectric module: Broadening sigma too small")
@@ -233,6 +249,23 @@ contains
     if (isLocalField .and. .not. allocated(sccCalc)) then
       @:RAISE_ERROR(errStatus, -1, "dielectric module: LocalField requires an SCC calculation,&
           & as it is the SCC gamma kernel that screens the response")
+    end if
+    etaLocalField = settings%localFieldBroadening
+    if (etaLocalField <= 0.0_dp) then
+      etaLocalField = settings%sigma
+    end if
+    if (isLocalField .and. etaLocalField < 2.0_dp * settings%gridSpacing) then
+      call warning(env%stdOut, "dielectric module: LocalFieldBroadening is not much larger than&
+          & GridSpacing, the screened spectrum will be poorly resolved")
+    end if
+    if (isLocalField .and. allocated(hybridXc)) then
+      call warning(env%stdOut, [character(80) ::&
+          & "The local field response contains the Hartree (gamma) channel only.",&
+          & "For a range-separated functional the long-range exchange kernel is larger",&
+          & "and of opposite sign, so the screening below does not merely fall short:",&
+          & "it moves the absorption the wrong way. For butadiene it shifts the main",&
+          & "line from 9.17 eV up to 10.56 eV, where the full kernel puts it at 6.29 eV.",&
+          & "Use the Casida module for range-separated spectra."])
     end if
 
     nOrbs = size(filling,dim=1)
@@ -296,6 +329,9 @@ contains
       upperEgy = max(upperEgy, wij(iKS)%data(nTrans(iKS)) + widthOfNonZero)
     end do
     lowerEgy = min(0.0_dp, lowerEgy)
+    if (isLocalField) then
+      upperEgy = upperEgy + localFieldEgyMargin * (upperEgy - lowerEgy)
+    end if
     nEgyPts = ceiling((upperEgy-lowerEgy) / settings%gridSpacing)
     nEgyPts = nEgyPts + 2 * nNonZero
 
@@ -404,16 +440,23 @@ contains
     deallocate(fij)
 
     allocate(reChi(6, 0:nEgyPts), source = 0.0_dp)
-    call kki2r(settings%gridSpacing, lowerEgy, imChi, reChi, eta)
 
     if (isLocalField) then
-      allocate(reChrgResp(nChrgChannel, 0:nEgyPts), source = 0.0_dp)
-      call kki2r(settings%gridSpacing, lowerEgy, imChrgResp, reChrgResp, eta)
-      allocate(reDipResp(3 * nAtom, 0:nEgyPts), source = 0.0_dp)
-      call kki2r(settings%gridSpacing, lowerEgy, imDipResp, reDipResp, eta)
-      call screenSusceptibility(reChi, imChi, reChrgResp, imChrgResp, reDipResp, imDipResp,&
-          & gammaMat, cellVol, errStatus)
+      ! chi0, the charge response and the charge-dipole response are continued to the same
+      ! complex frequency, without which the cancellation of the independent particle poles in
+      ! the Dyson equation below is not exact and the screened poles carry no width
+      allocate(chiCplx(6, 0:nEgyPts))
+      call kki2c(settings%gridSpacing, lowerEgy, imChi, chiCplx, etaLocalField)
+      allocate(chrgRespCplx(nChrgChannel, 0:nEgyPts))
+      call kki2c(settings%gridSpacing, lowerEgy, imChrgResp, chrgRespCplx, etaLocalField)
+      allocate(dipRespCplx(3 * nAtom, 0:nEgyPts))
+      call kki2c(settings%gridSpacing, lowerEgy, imDipResp, dipRespCplx, etaLocalField)
+      call screenSusceptibility(chiCplx, chrgRespCplx, dipRespCplx, gammaMat, cellVol, errStatus)
       @:PROPAGATE_ERROR(errStatus)
+      reChi(:,:) = real(chiCplx, dp)
+      imChi(:,:) = aimag(chiCplx)
+    else
+      call kki2r(settings%gridSpacing, lowerEgy, imChi, reChi, eta)
     end if
 
     !! Convert chi to epsilon
@@ -527,29 +570,26 @@ contains
   !!   chi = chi0 - (1/V) C^T gamma (1 + Pi gamma)^-1 C.
   !! At zero frequency Pi is positive semidefinite and gamma positive definite, so that
   !! gamma (1 + Pi gamma)^-1 = (gamma^-1 + Pi)^-1 is positive definite and the correction always
-  !! screens. Note also that the periodic gamma excludes the G=0 term of the Ewald sum,
-  !! so this is the modified (macroscopic field free) kernel and 1 + 4 pi chi is the macroscopic
-  !! dielectric function rather than its inverse.
-  subroutine screenSusceptibility(reChi, imChi, reChrgResp, imChrgResp, reDipResp, imDipResp,&
-      & gammaMat, cellVol, errStatus)
+  !! screens. Note also that the periodic gamma excludes the G=0 term of the Ewald sum, so this is
+  !! the modified (macroscopic field free) kernel and 1 + 4 pi chi is the macroscopic dielectric
+  !! function rather than its inverse.
+  !!
+  !! All three response functions must be supplied continued to the same complex frequency
+  !! omega + i eta (see kki2c). The zero of 1 + Pi gamma, which is the screened excitation, then
+  !! sits off the real axis and the resulting chi has a Lorentzian line of half width eta there.
+  !! With the response functions on the real axis instead, that zero would be a genuine pole: the
+  !! correction would still cancel the independent particle line, but the screened line would be
+  !! undamped and would carry no absorptive weight at all.
+  subroutine screenSusceptibility(chi, chrgResp, dipResp, gammaMat, cellVol, errStatus)
 
-    !> Real part of the susceptibility, screened on exit
-    real(dp), intent(inout) :: reChi(:,0:)
+    !> Susceptibility at omega + i eta, screened on exit
+    complex(dp), intent(inout) :: chi(:,0:)
 
-    !> Imaginary part of the susceptibility, screened on exit
-    real(dp), intent(inout) :: imChi(:,0:)
+    !> Atom resolved charge response at omega + i eta, lower triangle packed by columns
+    complex(dp), intent(in) :: chrgResp(:,0:)
 
-    !> Real part of the atom resolved charge response, lower triangle packed by columns
-    real(dp), intent(in) :: reChrgResp(:,0:)
-
-    !> Imaginary part of the atom resolved charge response
-    real(dp), intent(in) :: imChrgResp(:,0:)
-
-    !> Real part of the charge - dipole cross response, (atom + nAtom * (cartesian - 1))
-    real(dp), intent(in) :: reDipResp(:,0:)
-
-    !> Imaginary part of the charge - dipole cross response
-    real(dp), intent(in) :: imDipResp(:,0:)
+    !> Charge - dipole cross response at omega + i eta, (atom + nAtom * (cartesian - 1))
+    complex(dp), intent(in) :: dipResp(:,0:)
 
     !> Atom resolved gamma kernel
     real(dp), intent(in) :: gammaMat(:,:)
@@ -560,16 +600,16 @@ contains
     !> Status of operation
     type(TStatus), intent(out) :: errStatus
 
-    complex(dp), allocatable :: chrgResp(:,:), dipResp(:,:), dysonMat(:,:), gammaCplx(:,:)
+    complex(dp), allocatable :: chrgMat(:,:), dipMat(:,:), dysonMat(:,:), gammaCplx(:,:)
     complex(dp), allocatable :: screened(:,:)
     complex(dp) :: chiCorr(3,3)
     integer :: nAtom, nEgyPts, iOmega, iAt1, iAt2, iChannel, ii, jj, kk
 
     nAtom = size(gammaMat, dim=1)
-    nEgyPts = size(imChi, dim=2) - 1
+    nEgyPts = size(chi, dim=2) - 1
 
-    allocate(chrgResp(nAtom, nAtom))
-    allocate(dipResp(nAtom, 3))
+    allocate(chrgMat(nAtom, nAtom))
+    allocate(dipMat(nAtom, 3))
     allocate(dysonMat(nAtom, nAtom))
     allocate(screened(nAtom, 3))
     allocate(gammaCplx(nAtom, nAtom))
@@ -581,32 +621,27 @@ contains
       do iAt1 = 1, nAtom
         do iAt2 = iAt1, nAtom
           iChannel = iChannel + 1
-          chrgResp(iAt2, iAt1) = cmplx(reChrgResp(iChannel, iOmega),&
-              & imChrgResp(iChannel, iOmega), dp)
-          chrgResp(iAt1, iAt2) = chrgResp(iAt2, iAt1)
+          chrgMat(iAt2, iAt1) = chrgResp(iChannel, iOmega)
+          chrgMat(iAt1, iAt2) = chrgMat(iAt2, iAt1)
         end do
       end do
       do kk = 1, 3
-        dipResp(:, kk) = cmplx(reDipResp(1 + (kk-1)*nAtom : kk*nAtom, iOmega),&
-            & imDipResp(1 + (kk-1)*nAtom : kk*nAtom, iOmega), dp)
+        dipMat(:, kk) = dipResp(1 + (kk-1)*nAtom : kk*nAtom, iOmega)
       end do
 
-      dysonMat(:,:) = matmul(chrgResp, gammaCplx)
+      dysonMat(:,:) = matmul(chrgMat, gammaCplx)
       do iAt1 = 1, nAtom
         dysonMat(iAt1, iAt1) = dysonMat(iAt1, iAt1) + 1.0_dp
       end do
-      screened(:,:) = dipResp
+      screened(:,:) = dipMat
       call gesv(dysonMat, screened, status=errStatus)
       @:PROPAGATE_ERROR(errStatus)
 
-      chiCorr(:,:) = matmul(transpose(dipResp), matmul(gammaCplx, screened)) / cellVol
+      chiCorr(:,:) = matmul(transpose(dipMat), matmul(gammaCplx, screened)) / cellVol
       do kk = 1, 6
         ii = quadOrder(1, kk)
         jj = quadOrder(2, kk)
-        reChi(kk, iOmega) = reChi(kk, iOmega)&
-            & - 0.5_dp * real(chiCorr(ii, jj) + chiCorr(jj, ii), dp)
-        imChi(kk, iOmega) = imChi(kk, iOmega)&
-            & - 0.5_dp * aimag(chiCorr(ii, jj) + chiCorr(jj, ii))
+        chi(kk, iOmega) = chi(kk, iOmega) - 0.5_dp * (chiCorr(ii, jj) + chiCorr(jj, ii))
       end do
 
     end do

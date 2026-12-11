@@ -5514,6 +5514,16 @@ contains
             & .false.)
         call getChildValue(child, "LocalField",&
             & ctrl%evaluateDielectricFn%isLocalFieldIncluded, .false.)
+        if (ctrl%evaluateDielectricFn%isLocalFieldIncluded) then
+          ! Defaults to Sigma, which the dielectric module substitutes when this is zero
+          call getChildValue(child, "LocalFieldBroadening",&
+              & ctrl%evaluateDielectricFn%localFieldBroadening, 0.0_dp, modifier=modifier,&
+              & child=child2)
+          call convertUnitHsd(char(modifier), energyUnits, child2,&
+              & ctrl%evaluateDielectricFn%localFieldBroadening)
+          if (ctrl%evaluateDielectricFn%localFieldBroadening < 0.0_dp)&
+              & call detailedError(child, "Negative LocalFieldBroadening")
+        end if
       end if
 
       call localiseName(node, "Localize", "Localise")
